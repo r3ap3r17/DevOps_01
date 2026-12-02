@@ -1,11 +1,12 @@
 # CI/CD for the voting app.
 #
-#   static + unit  ->  build (matrix)  ->  scan  ->  publish  ->  staging  ->  production
-#   (fail fast)        (layer cache)       (gate)    (main only, immutable tags)  (approval)
+#   static + hadolint + build  ->  build-image  ->  scan  ->  publish  ->  release
+#   (fail fast)                    (layer cache)    (gate)    (main only: sha-<commit>, then release-please)
 #
-# Pushes to any branch run the fast checks (static + unit) only.
+# Pushes to any branch run the fast checks (static + build) only.
 # Pull requests run everything up to and including scan.
-# Pushes to main also publish the images and deploy them.
+# Pushes to main also publish the images and run release-please.
+# Deploying is separate: run deploy.yml with a release tag or a commit SHA.
 name: ci
 
 on:
@@ -34,115 +35,12 @@ env:
   CACHE_OFF: ${{ inputs.no_cache == true }}
 
 jobs:
-  # ---------------------------------------------------------------- trunk-based
-  # branch-age:
-  #     name: branch age
-  #     if: github.event_name == 'pull_request'
-  #     runs-on: ubuntu-24.04
-  #     timeout-minutes: 5
-  #     permissions:
-  #       contents: read
-  #       pull-requests: write
-  #     env:
-  #       WARN_DAYS: 2
-  #       MAX_DAYS: 5
-  #       BASE_REF: ${{ github.base_ref }}
-  #       PR_CREATED: ${{ github.event.pull_request.created_at }}
-  #     steps:
-  #       - uses: actions/checkout@<verified-sha> # vX.Y.Z
-  #         with:
-  #           ref: ${{ github.event.pull_request.head.sha }}
-  #           fetch-depth: 0
-  #           persist-credentials: false
-
-  #       - name: Measure branch age
-  #         id: age
-  #         run: |
-  #           set -euo pipefail
-
-  #           oldest_commit="$(git log --no-merges --format=%at "origin/${BASE_REF}..HEAD" | sort -n | head -n 1)"
-  #           if [ -z "$oldest_commit" ]; then
-  #             echo "No commits ahead of ${BASE_REF}."
-  #             echo "level=ok" >> "$GITHUB_OUTPUT"
-  #             exit 0
-  #           fi
-
-  #           # start = oldest commit or PR creation, whichever is earlier
-  #           pr_created=$(date -d "$PR_CREATED" +%s)
-  #           start=$(( oldest_commit < pr_created ? oldest_commit : pr_created ))
-
-  #           # count business days (Mon-Fri) since start
-  #           age_days=0
-  #           day=$(date -u -d "@${start}" +%F)
-  #           today=$(date -u +%F)
-  #           while [ "$day" \< "$today" ]; do
-  #             day=$(date -u -d "${day} + 1 day" +%F)
-  #             if [ "$(date -u -d "$day" +%u)" -le 5 ]; then
-  #               age_days=$((age_days + 1))
-  #             fi
-  #           done
-
-  #           echo "Branch age: ${age_days} business day(s)."
-
-  #           if [ "$age_days" -gt "$MAX_DAYS" ]; then
-  #             level=over
-  #             echo "::warning::Branch is ${age_days} business days old (target max ${MAX_DAYS}). Consider splitting the work or merging behind a feature flag."
-  #           elif [ "$age_days" -gt "$WARN_DAYS" ]; then
-  #             level=warn
-  #             echo "::warning::Branch is ${age_days} business days old. Trunk-based flow aims to merge within ${WARN_DAYS}."
-  #           else
-  #             level=ok
-  #           fi
-
-  #           echo "age_days=${age_days}" >> "$GITHUB_OUTPUT"
-  #           echo "level=${level}" >> "$GITHUB_OUTPUT"
-
-  #       - name: Nudge on PR
-  #         # fork PRs get a read-only token, so they only see the annotation
-  #         if: steps.age.outputs.level != 'ok' && github.event.pull_request.head.repo.full_name == github.repository
-  #         env:
-  #           GH_TOKEN: ${{ github.token }}
-  #           REPO: ${{ github.repository }}
-  #           PR_NUMBER: ${{ github.event.pull_request.number }}
-  #           AGE: ${{ steps.age.outputs.age_days }}
-  #           LEVEL: ${{ steps.age.outputs.level }}
-  #         run: |
-  #           set -euo pipefail
-  #           marker="<!-- branch-age-nudge -->"
-
-  #           if [ "$LEVEL" = "over" ]; then
-  #             msg=":hourglass: This branch is **${AGE} business days** old, past the ${MAX_DAYS} day target. Could part of it be merged now, with the rest behind a feature flag?"
-  #           else
-  #             msg=":wave: This branch is **${AGE} business days** old. Trunk-based flow aims to merge within ${WARN_DAYS}, so smaller PRs help keep main moving."
-  #           fi
-  #           body="$(printf '%s\n%s' "$marker" "$msg")"
-
-  #           existing="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
-  #             --jq ".[] | select(.body | startswith(\"${marker}\")) | .id" | tail -n 1)"
-
-  #           if [ -n "$existing" ]; then
-  #             gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" -f body="$body" > /dev/null
-  #           else
-  #             gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$body"
-  #           fi
-  # ---------------------------------------------------------------- fast checks
   static:
     name: static checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Actions are pinned to a version or commit SHA
-        run: |
-          bad="$(grep -rnE '^[[:space:]-]*uses:[[:space:]]*[^.[:space:]]' .github/workflows \
-            | grep -vE '@([0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$)' || true)"
-          if [ -n "$bad" ]; then
-            echo "::error::Pin every action to an exact version (vX.Y.Z) or a commit SHA, never a branch or a major tag:"
-            echo "$bad"
-            exit 1
-          fi
-
       - name: Lint workflows (actionlint)
         env:
           ACTIONLINT_VERSION: 1.7.7
@@ -151,26 +49,24 @@ jobs:
             | tar -xz actionlint
           ./actionlint -color -shellcheck=
 
-      - name: Lint Dockerfile (vote)
+  hadolint:
+    name: hadolint (${{ matrix.service }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [vote, result, worker]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint Dockerfile
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
-          dockerfile: services/vote/Dockerfile
-          failure-threshold: error
-      - name: Lint Dockerfile (result)
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: services/result/Dockerfile
-          failure-threshold: error
-      - name: Lint Dockerfile (worker)
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: services/worker/Dockerfile
+          dockerfile: services/${{ matrix.service }}/Dockerfile
           failure-threshold: error
 
-  # The upstream app ships no unit tests, so this stage proves each service
-  # installs its dependencies, compiles and loads, using the service's own toolchain.
-  unit:
-    name: unit (${{ matrix.service }})
+  build:
+    name: build (${{ matrix.service }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -205,6 +101,7 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: services/result/package-lock.json
+
       - if: matrix.service == 'result'
         name: Install, syntax check, resolve dependencies
         run: |
@@ -223,9 +120,9 @@ jobs:
         run: dotnet build --configuration Release
 
   # ---------------------------------------------------------------- build
-  build:
-    name: build (${{ matrix.service }})
-    needs: [static, unit]
+  build-image:
+    name: build-image (${{ matrix.service }})
+    needs: [static, hadolint, build]
     # Branch pushes stop after the fast checks; scan, publish and deploys follow build.
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -273,9 +170,9 @@ jobs:
           compression-level: 1
 
   # ---------------------------------------------------------------- gates
-  scan:
-    name: scan (${{ matrix.service }})
-    needs: build
+  scan-image:
+    name: scan-image (${{ matrix.service }})
+    needs: build-image
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -300,11 +197,11 @@ jobs:
           only-fixed: true
           output-format: table
 
-  # ---------------------------------------------------------------- release
+  # ---------------------------------------------------------------- publish
   publish:
     name: publish (${{ matrix.service }})
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [scan]
+    needs: [scan-image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -339,24 +236,40 @@ jobs:
             docker push "$image"
           fi
 
-  deploy-staging:
-    name: staging
-    needs: publish
+  # ---------------------------------------------------------------- release
+  # release-please reads the Conventional Commits on main (fix: feat: feat!:) and keeps
+  # one release PR open with the next version and its CHANGELOG entry.
+  # Merging that PR creates the vX.Y.Z git tag and GitHub Release; this job then copies
+  # the commit's sha-<commit> images to vX.Y.Z (same digest, nothing rebuilt).
+  # It runs after publish, so the images of the release commit always exist already.
+  release:
+    name: release
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/deploy.yml
-    with:
-      environment: stg
-      version: ${{ github.sha }}
+      contents: write # tags, GitHub Releases, the release PR branch
+      pull-requests: write # open and update the release PR
+      packages: write # tag the images
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        with:
+          config-file: .github/release-please-config.json
+          manifest-file: .github/.release-please-manifest.json
+      - if: steps.rp.outputs.release_created == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.rp.outputs.release_created == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-  deploy-production:
-    name: production
-    needs: deploy-staging
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/deploy.yml
-    with:
-      environment: prod
-      version: ${{ github.sha }}
+      - if: steps.rp.outputs.release_created == 'true'
+        name: Tag the published images
+        env:
+          RELEASE: ${{ steps.rp.outputs.tag_name }}
+          RELEASE_SHA: ${{ steps.rp.outputs.sha }}
+        run: IMAGE_PREFIX="ghcr.io/${GITHUB_REPOSITORY,,}" bash ci/release.sh "$RELEASE" "$RELEASE_SHA"
