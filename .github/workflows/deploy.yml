@@ -7,7 +7,7 @@
 #
 # When the Kubernetes milestone starts, only the "Promote" step changes: it will
 # write the image digests into the manifests Argo CD watches instead of moving tags.
-name: deploy
+name: Deploy To Env
 run-name: deploy ${{ inputs.version }} to ${{ inputs.environment }}
 
 on:
