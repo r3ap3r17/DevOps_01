@@ -50,12 +50,18 @@ deploy (run by hand)   point stg or prod at a release tag or commit
    and require these status checks:
    `static checks`, `hadolint (vote)`, `hadolint (result)`, `hadolint (worker)`,
    `build (vote)`, `build (result)`, `build (worker)`,
+   `build-image (vote)`, `build-image (result)`, `build-image (worker)`,
    `scan-image (vote)`, `scan-image (result)`, `scan-image (worker)`.
    The names must match the job names exactly, or PRs wait forever for a check that never runs.
 3. **Short-lived branches.** Settings > General: turn on *Automatically delete head branches*
    and allow only squash merges, so the PR title becomes the commit message release-please reads.
-4. **Let release-please open PRs.** Settings > Actions > General > Workflow permissions:
-   tick *Allow GitHub Actions to create and approve pull requests*.
+4. **Give release-please a token.** PRs opened with the workflow's own token start no CI, so
+   the release PR would wait forever for its required checks. Create a fine-grained personal
+   access token (Settings > Developer settings > Fine-grained tokens): repository access *Only
+   this repository*, permissions *Contents*, *Pull requests* and *Issues* set to *Read and
+   write* (Issues is for the `autorelease:` labels). Save it as the repository secret
+   `RELEASE_PLEASE_TOKEN` (Settings > Secrets and variables > Actions). The token expires,
+   so set a reminder to renew it.
 5. **Protect release tags.** Settings > Rules > Rulesets > New tag ruleset, target `v*`:
    *Restrict updates* and *Restrict deletions*. Leave creation allowed, release-please needs it.
 6. **Pin new actions to SHAs.** When a workflow gets a new `uses: …@vX`, run and commit:
@@ -102,9 +108,10 @@ Don't push `v*` tags by hand: release-please tracks the version in `.github/.rel
 and fails if a tag it wants already exists. To force a version, put `Release-As: 2.0.0` in a
 commit message body.
 
-**The release PR does not start CI.** release-please opens it with the workflow's own token, and
-GitHub does not start workflows for that. With the required checks from setup step 2, the PR
-waits for checks. Close and reopen it to start them, or later give release-please a GitHub App token.
+**The release PR runs CI like any other PR** because release-please opens it with
+`RELEASE_PLEASE_TOKEN` (setup step 4). If its checks stay at *Expected — Waiting*, the secret is
+missing or expired: release-please then fails with a 401. Renew the token, re-run the `release`
+job, then close and reopen the existing PR to start its checks.
 
 If image tagging fails (e.g. a registry hiccup), re-run the `release` job. `release.sh` skips
 tags that already exist.

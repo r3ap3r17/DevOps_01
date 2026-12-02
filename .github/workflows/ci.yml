@@ -7,7 +7,7 @@
 # Pull requests run everything up to and including scan.
 # Pushes to main also publish the images and run release-please.
 # Deploying is separate: run deploy.yml with a release tag or a commit SHA.
-name: ci
+name: CI/CD
 
 on:
   pull_request:
@@ -242,6 +242,10 @@ jobs:
   # Merging that PR creates the vX.Y.Z git tag and GitHub Release; this job then copies
   # the commit's sha-<commit> images to vX.Y.Z (same digest, nothing rebuilt).
   # It runs after publish, so the images of the release commit always exist already.
+  #
+  # release-please uses the RELEASE_PLEASE_TOKEN secret (a fine-grained PAT), not the
+  # workflow's own token: GitHub starts no workflows for PRs opened with GITHUB_TOKEN, so
+  # the release PR would wait forever for its required checks.
   release:
     name: release
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -249,13 +253,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write # tags, GitHub Releases, the release PR branch
-      pull-requests: write # open and update the release PR
+      contents: read # checkout; release-please writes with RELEASE_PLEASE_TOKEN
       packages: write # tag the images
     steps:
       - id: rp
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
       - if: steps.rp.outputs.release_created == 'true'
